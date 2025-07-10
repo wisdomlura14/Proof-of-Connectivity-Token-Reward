@@ -1,0 +1,204 @@
+(define-constant contract-owner tx-sender)
+(define-constant err-owner-only (err u100))
+(define-constant err-not-found (err u101))
+(define-constant err-already-exists (err u102))
+(define-constant err-invalid-input (err u103))
+(define-constant err-insufficient-balance (err u104))
+
+(define-fungible-token connectivity-token u1000000000)
+
+(define-map nodes
+  { node-id: principal }
+  {
+    registered-at: uint,
+    last-heartbeat: uint,
+    total-uptime: uint,
+    average-latency: uint,
+    reward-balance: uint,
+    is-active: bool
+  }
+)
+
+(define-map node-stats
+  { node-id: principal }
+  {
+    heartbeat-count: uint,
+    cumulative-latency: uint,
+    total-downtime: uint
+  }
+)
+
+(define-data-var total-nodes uint u0)
+(define-data-var reward-rate uint u10)
+(define-data-var min-uptime-threshold uint u86400)
+
+(define-public (register-node)
+  (let ((node-id tx-sender)
+        (current-block stacks-block-height))
+    (asserts! (is-none (map-get? nodes { node-id: node-id })) err-already-exists)
+    (map-set nodes
+      { node-id: node-id }
+      {
+        registered-at: current-block,
+        last-heartbeat: current-block,
+        total-uptime: u0,
+        average-latency: u0,
+        reward-balance: u0,
+        is-active: true
+      }
+    )
+    (map-set node-stats
+      { node-id: node-id }
+      {
+        heartbeat-count: u0,
+        cumulative-latency: u0,
+        total-downtime: u0
+      }
+    )
+    (var-set total-nodes (+ (var-get total-nodes) u1))
+    (try! (ft-mint? connectivity-token u1000 node-id))
+    (ok true)
+  )
+)
+
+(define-public (submit-heartbeat (latency uint))
+  (let ((node-id tx-sender)
+        (current-block stacks-block-height))
+    (match (map-get? nodes { node-id: node-id })
+      node-data
+      (let ((time-since-last (- current-block (get last-heartbeat node-data)))
+            (stats (default-to
+              { heartbeat-count: u0, cumulative-latency: u0, total-downtime: u0 }
+              (map-get? node-stats { node-id: node-id }))))
+        (asserts! (get is-active node-data) err-not-found)
+        (asserts! (< latency u10000) err-invalid-input)
+        (map-set nodes
+          { node-id: node-id }
+          {
+            registered-at: (get registered-at node-data),
+            last-heartbeat: current-block,
+            total-uptime: (+ (get total-uptime node-data) time-since-last),
+            average-latency: (/ (+ (get cumulative-latency stats) latency) 
+                               (+ (get heartbeat-count stats) u1)),
+            reward-balance: (get reward-balance node-data),
+            is-active: true
+          }
+        )
+        (map-set node-stats
+          { node-id: node-id }
+          {
+            heartbeat-count: (+ (get heartbeat-count stats) u1),
+            cumulative-latency: (+ (get cumulative-latency stats) latency),
+            total-downtime: (get total-downtime stats)
+          }
+        )
+        (ok true)
+      )
+      err-not-found
+    )
+  )
+)
+
+(define-public (calculate-rewards (node-id principal))
+  (match (map-get? nodes { node-id: node-id })
+    node-data
+    (let ((uptime (get total-uptime node-data))
+          (latency (get average-latency node-data))
+          (base-reward (var-get reward-rate)))
+      (if (>= uptime (var-get min-uptime-threshold))
+        (let ((uptime-bonus (/ (* uptime base-reward) u100000))
+              (latency-penalty (if (> latency u1000) (/ latency u100) u0))
+              (final-reward (if (> uptime-bonus latency-penalty) 
+                              (- uptime-bonus latency-penalty) 
+                              u0)))
+          (map-set nodes
+            { node-id: node-id }
+            (merge node-data { reward-balance: (+ (get reward-balance node-data) final-reward) })
+          )
+          (ok final-reward)
+        )
+        (ok u0)
+      )
+    )
+    err-not-found
+  )
+)
+
+(define-public (claim-rewards)
+  (let ((node-id tx-sender))
+    (match (map-get? nodes { node-id: node-id })
+      node-data
+      (let ((reward-amount (get reward-balance node-data)))
+        (asserts! (> reward-amount u0) err-insufficient-balance)
+        (try! (ft-mint? connectivity-token reward-amount node-id))
+        (map-set nodes
+          { node-id: node-id }
+          (merge node-data { reward-balance: u0 })
+        )
+        (ok reward-amount)
+      )
+      err-not-found
+    )
+  )
+)
+
+(define-public (deactivate-node (node-id principal))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (match (map-get? nodes { node-id: node-id })
+      node-data
+      (begin
+        (map-set nodes
+          { node-id: node-id }
+          (merge node-data { is-active: false })
+        )
+        (ok true)
+      )
+      err-not-found
+    )
+  )
+)
+
+(define-public (update-reward-rate (new-rate uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (var-set reward-rate new-rate)
+    (ok true)
+  )
+)
+
+(define-public (update-min-uptime (new-threshold uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (var-set min-uptime-threshold new-threshold)
+    (ok true)
+  )
+)
+
+(define-read-only (get-node-info (node-id principal))
+  (map-get? nodes { node-id: node-id })
+)
+
+(define-read-only (get-node-stats (node-id principal))
+  (map-get? node-stats { node-id: node-id })
+)
+
+(define-read-only (get-total-nodes)
+  (var-get total-nodes)
+)
+
+(define-read-only (get-reward-rate)
+  (var-get reward-rate)
+)
+
+(define-read-only (get-min-uptime-threshold)
+  (var-get min-uptime-threshold)
+)
+
+(define-read-only (get-token-balance (node-id principal))
+  (ft-get-balance connectivity-token node-id)
+)
+
+(define-read-only (get-contract-owner)
+  contract-owner
+)
