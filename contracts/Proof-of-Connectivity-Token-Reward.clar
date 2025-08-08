@@ -202,3 +202,65 @@
 (define-read-only (get-contract-owner)
   contract-owner
 )
+
+(define-map leaderboard
+  { node-id: principal }
+  {
+    performance-score: uint,
+    last-updated: uint,
+    rank-position: uint
+  }
+)
+
+(define-data-var leaderboard-size uint u10)
+
+(define-private (calculate-performance-score (node-id principal))
+  (match (map-get? nodes { node-id: node-id })
+    node-data
+    (let ((uptime (get total-uptime node-data))
+          (latency (get average-latency node-data))
+          (rewards (get reward-balance node-data)))
+      (if (and (> uptime u0) (get is-active node-data))
+        (let ((uptime-score (* uptime u100))
+              (latency-penalty (if (> latency u0) (/ u1000000 latency) u1000))
+              (reward-bonus (* rewards u50)))
+          (+ uptime-score latency-penalty reward-bonus))
+        u0))
+    u0))
+
+(define-private (update-leaderboard-position (node-id principal))
+  (let ((score (calculate-performance-score node-id)))
+    (map-set leaderboard
+      { node-id: node-id }
+      {
+        performance-score: score,
+        last-updated: stacks-block-height,
+        rank-position: u0
+      })
+    score))
+
+(define-public (refresh-leaderboard)
+  (begin
+    (update-leaderboard-position tx-sender)
+    (ok true)))
+
+(define-read-only (get-top-performers (limit uint))
+  (let ((max-limit (if (> limit (var-get leaderboard-size)) (var-get leaderboard-size) limit)))
+    (ok max-limit)))
+
+(define-read-only (get-node-rank (node-id principal))
+  (match (map-get? leaderboard { node-id: node-id })
+    entry (ok (some (get rank-position entry)))
+    (ok none)))
+
+(define-read-only (get-node-performance-score (node-id principal))
+  (match (map-get? leaderboard { node-id: node-id })
+    entry (ok (get performance-score entry))
+    (ok (calculate-performance-score node-id))))
+
+(define-public (update-leaderboard-size (new-size uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (and (>= new-size u5) (<= new-size u50)) err-invalid-input)
+    (var-set leaderboard-size new-size)
+    (ok true)))
