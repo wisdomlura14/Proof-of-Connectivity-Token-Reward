@@ -5,6 +5,11 @@
 (define-constant err-invalid-input (err u103))
 (define-constant err-insufficient-balance (err u104))
 
+(define-data-var delegation-lock-period uint u2016)
+(define-data-var min-delegation-amount uint u100)
+(define-data-var max-delegation-per-node uint u100000)
+(define-data-var delegation-reward-rate uint u15)
+
 (define-fungible-token connectivity-token u1000000000)
 
 (define-map nodes
@@ -264,3 +269,94 @@
     (asserts! (and (>= new-size u5) (<= new-size u50)) err-invalid-input)
     (var-set leaderboard-size new-size)
     (ok true)))
+
+
+(define-map delegations
+  { delegator: principal, node-id: principal }
+  {
+    amount: uint,
+    delegated-at: uint,
+    unlock-height: uint,
+    cumulative-rewards: uint
+  }
+)
+
+(define-map node-delegation-totals
+  { node-id: principal }
+  { total-delegated: uint, delegator-count: uint }
+)
+
+(define-public (delegate-to-node (node-id principal) (amount uint))
+  (let ((delegator tx-sender)
+        (current-height stacks-block-height)
+        (unlock-height (+ current-height (var-get delegation-lock-period)))
+        (existing-total (default-to { total-delegated: u0, delegator-count: u0 }
+                          (map-get? node-delegation-totals { node-id: node-id }))))
+    (asserts! (>= amount (var-get min-delegation-amount)) err-invalid-input)
+    (asserts! (is-some (map-get? nodes { node-id: node-id })) err-not-found)
+    (asserts! (<= (+ (get total-delegated existing-total) amount) 
+              (var-get max-delegation-per-node)) err-invalid-input)
+    (asserts! (>= (ft-get-balance connectivity-token delegator) amount) err-insufficient-balance)
+    (try! (ft-transfer? connectivity-token amount delegator (as-contract tx-sender)))
+    (map-set delegations
+      { delegator: delegator, node-id: node-id }
+      {
+        amount: amount,
+        delegated-at: current-height,
+        unlock-height: unlock-height,
+        cumulative-rewards: u0
+      })
+    (map-set node-delegation-totals
+      { node-id: node-id }
+      {
+        total-delegated: (+ (get total-delegated existing-total) amount),
+        delegator-count: (+ (get delegator-count existing-total) u1)
+      })
+    (ok amount)))
+
+(define-public (undelegate-from-node (node-id principal))
+  (let ((delegator tx-sender))
+    (match (map-get? delegations { delegator: delegator, node-id: node-id })
+      delegation-data
+      (let ((current-height stacks-block-height)
+            (amount (get amount delegation-data))
+            (existing-total (unwrap! (map-get? node-delegation-totals { node-id: node-id }) 
+                            err-not-found)))
+        (asserts! (>= current-height (get unlock-height delegation-data)) err-invalid-input)
+        (try! (as-contract (ft-transfer? connectivity-token amount tx-sender delegator)))
+        (map-delete delegations { delegator: delegator, node-id: node-id })
+        (map-set node-delegation-totals
+          { node-id: node-id }
+          {
+            total-delegated: (- (get total-delegated existing-total) amount),
+            delegator-count: (- (get delegator-count existing-total) u1)
+          })
+        (ok amount))
+      err-not-found)))
+
+(define-public (claim-delegation-rewards (node-id principal))
+  (let ((delegator tx-sender))
+    (match (map-get? delegations { delegator: delegator, node-id: node-id })
+      delegation-data
+      (match (map-get? nodes { node-id: node-id })
+        node-data
+        (let ((node-rewards (get reward-balance node-data))
+              (delegation-amount (get amount delegation-data))
+              (total-delegated (get total-delegated (unwrap! (map-get? node-delegation-totals { node-id: node-id }) err-not-found)))
+              (delegator-share (if (> total-delegated u0) 
+                               (/ (* node-rewards delegation-amount (var-get delegation-reward-rate)) 
+                                  (* total-delegated u100)) u0)))
+          (asserts! (> delegator-share u0) err-insufficient-balance)
+          (try! (ft-mint? connectivity-token delegator-share delegator))
+          (map-set delegations
+            { delegator: delegator, node-id: node-id }
+            (merge delegation-data { cumulative-rewards: (+ (get cumulative-rewards delegation-data) delegator-share) }))
+          (ok delegator-share))
+        err-not-found)
+      err-not-found)))
+
+(define-read-only (get-delegation-info (delegator principal) (node-id principal))
+  (map-get? delegations { delegator: delegator, node-id: node-id }))
+
+(define-read-only (get-node-delegation-total (node-id principal))
+  (map-get? node-delegation-totals { node-id: node-id }))
