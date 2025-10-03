@@ -360,3 +360,82 @@
 
 (define-read-only (get-node-delegation-total (node-id principal))
   (map-get? node-delegation-totals { node-id: node-id }))
+
+
+(define-constant err-reputation-threshold (err u105))
+(define-constant violation-minor u1)
+(define-constant violation-major u5)
+(define-constant violation-critical u10)
+(define-constant slash-threshold-minor u10)
+(define-constant slash-threshold-major u25)
+(define-constant slash-threshold-critical u50)
+
+(define-map node-reputation
+  { node-id: principal }
+  {
+    violation-points: uint,
+    total-violations: uint,
+    last-violation: uint,
+    slash-count: uint,
+    reputation-score: uint
+  }
+)
+
+(define-data-var decay-rate uint u5)
+(define-data-var slash-rate-minor uint u10)
+(define-data-var slash-rate-major uint u25)
+(define-data-var slash-rate-critical uint u50)
+
+(define-private (apply-reputation-decay (node-id principal))
+  (match (map-get? node-reputation { node-id: node-id })
+    rep-data
+    (let ((blocks-since-violation (- stacks-block-height (get last-violation rep-data)))
+          (decay-amount (/ (* blocks-since-violation (var-get decay-rate)) u1000))
+          (current-points (get violation-points rep-data))
+          (new-points (if (> current-points decay-amount) (- current-points decay-amount) u0)))
+      new-points)
+    u0))
+
+(define-public (record-violation (node-id principal) (severity uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (is-some (map-get? nodes { node-id: node-id })) err-not-found)
+    (let ((current-rep (default-to 
+            { violation-points: u0, total-violations: u0, last-violation: u0, slash-count: u0, reputation-score: u100 }
+            (map-get? node-reputation { node-id: node-id })))
+          (decayed-points (apply-reputation-decay node-id))
+          (new-points (+ decayed-points severity))
+          (new-total (+ (get total-violations current-rep) u1))
+          (new-score (if (>= new-total u10) (- u100 (* (/ new-total u10) u5)) u100)))
+      (map-set node-reputation
+        { node-id: node-id }
+        {
+          violation-points: new-points,
+          total-violations: new-total,
+          last-violation: stacks-block-height,
+          slash-count: (get slash-count current-rep),
+          reputation-score: new-score
+        })
+      (try! (execute-slash-if-needed node-id new-points))
+      (ok new-points))))
+
+(define-private (execute-slash-if-needed (node-id principal) (points uint))
+  (match (map-get? nodes { node-id: node-id })
+    node-data
+    (let ((reward-balance (get reward-balance node-data))
+          (slash-percentage (if (>= points slash-threshold-critical) (var-get slash-rate-critical)
+                            (if (>= points slash-threshold-major) (var-get slash-rate-major)
+                            (if (>= points slash-threshold-minor) (var-get slash-rate-minor) u0))))
+          (slash-amount (/ (* reward-balance slash-percentage) u100)))
+      (if (> slash-amount u0)
+        (let ((new-balance (- reward-balance slash-amount))
+              (rep-data (unwrap! (map-get? node-reputation { node-id: node-id }) err-not-found)))
+          (map-set nodes { node-id: node-id } (merge node-data { reward-balance: new-balance }))
+          (map-set node-reputation { node-id: node-id } 
+            (merge rep-data { slash-count: (+ (get slash-count rep-data) u1) }))
+          (ok slash-amount))
+        (ok u0)))
+    (ok u0)))
+
+(define-read-only (get-node-reputation (node-id principal))
+  (map-get? node-reputation { node-id: node-id }))
