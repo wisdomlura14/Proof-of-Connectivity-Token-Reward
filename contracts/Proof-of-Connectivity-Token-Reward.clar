@@ -5,6 +5,17 @@
 (define-constant err-invalid-input (err u103))
 (define-constant err-insufficient-balance (err u104))
 
+(define-constant err-pool-insufficient (err u106))
+(define-constant err-not-eligible (err u107))
+(define-constant err-cooldown-active (err u108))
+(define-constant min-insurance-reputation u60)
+(define-constant insurance-reimbursement-rate u50)
+(define-constant insurance-cooldown-period u1008)
+
+(define-data-var total-pool-balance uint u0)
+(define-data-var min-contribution uint u100)
+(define-data-var max-claim-percentage uint u75)
+
 (define-data-var delegation-lock-period uint u2016)
 (define-data-var min-delegation-amount uint u100)
 (define-data-var max-delegation-per-node uint u100000)
@@ -439,3 +450,111 @@
 
 (define-read-only (get-node-reputation (node-id principal))
   (map-get? node-reputation { node-id: node-id }))
+
+
+(define-map insurance-pool
+  { operator: principal }
+  {
+    contributed-amount: uint,
+    joined-at: uint,
+    total-claims-received: uint,
+    last-withdrawal: uint
+  }
+)
+
+(define-map insurance-claims
+  { operator: principal, claim-height: uint }
+  { amount: uint, processed: bool }
+)
+
+(define-public (join-insurance-pool (contribution uint))
+  (let ((operator tx-sender)
+        (current-height stacks-block-height))
+    (asserts! (>= contribution (var-get min-contribution)) err-invalid-input)
+    (asserts! (is-some (map-get? nodes { node-id: operator })) err-not-found)
+    (asserts! (>= (ft-get-balance connectivity-token operator) contribution) err-insufficient-balance)
+    (try! (ft-transfer? connectivity-token contribution operator (as-contract tx-sender)))
+    (match (map-get? insurance-pool { operator: operator })
+      existing
+      (map-set insurance-pool
+        { operator: operator }
+        (merge existing { contributed-amount: (+ (get contributed-amount existing) contribution) }))
+      (map-set insurance-pool
+        { operator: operator }
+        {
+          contributed-amount: contribution,
+          joined-at: current-height,
+          total-claims-received: u0,
+          last-withdrawal: u0
+        }))
+    (var-set total-pool-balance (+ (var-get total-pool-balance) contribution))
+    (ok contribution)))
+
+(define-public (claim-insurance-reimbursement)
+  (let ((operator tx-sender)
+        (current-height stacks-block-height))
+    (match (map-get? node-reputation { node-id: operator })
+      rep-data
+      (match (map-get? insurance-pool { operator: operator })
+        pool-data
+        (let ((slash-count (get slash-count rep-data))
+              (reputation (get reputation-score rep-data))
+              (last-slash (get last-violation rep-data))
+              (contributed (get contributed-amount pool-data))
+              (pool-balance (var-get total-pool-balance))
+              (max-claim (* contributed (var-get max-claim-percentage) (/ u1 u100)))
+              (reimbursement (/ (* contributed insurance-reimbursement-rate) u100)))
+          (asserts! (> slash-count u0) err-not-eligible)
+          (asserts! (>= reputation min-insurance-reputation) err-not-eligible)
+          (asserts! (is-none (map-get? insurance-claims { operator: operator, claim-height: last-slash })) err-already-exists)
+          (asserts! (>= pool-balance reimbursement) err-pool-insufficient)
+          (try! (as-contract (ft-transfer? connectivity-token reimbursement tx-sender operator)))
+          (map-set insurance-claims
+            { operator: operator, claim-height: last-slash }
+            { amount: reimbursement, processed: true })
+          (map-set insurance-pool
+            { operator: operator }
+            (merge pool-data { total-claims-received: (+ (get total-claims-received pool-data) reimbursement) }))
+          (var-set total-pool-balance (- pool-balance reimbursement))
+          (ok reimbursement))
+        err-not-found)
+      err-not-found)))
+
+(define-public (withdraw-from-pool (amount uint))
+  (let ((operator tx-sender)
+        (current-height stacks-block-height))
+    (match (map-get? insurance-pool { operator: operator })
+      pool-data
+      (let ((contributed (get contributed-amount pool-data))
+            (last-withdraw (get last-withdrawal pool-data))
+            (cooldown-passed (>= (- current-height last-withdraw) insurance-cooldown-period)))
+        (asserts! (or (is-eq last-withdraw u0) cooldown-passed) err-cooldown-active)
+        (asserts! (<= amount contributed) err-insufficient-balance)
+        (try! (as-contract (ft-transfer? connectivity-token amount tx-sender operator)))
+        (map-set insurance-pool
+          { operator: operator }
+          (merge pool-data {
+            contributed-amount: (- contributed amount),
+            last-withdrawal: current-height
+          }))
+        (var-set total-pool-balance (- (var-get total-pool-balance) amount))
+        (ok amount))
+      err-not-found)))
+
+(define-read-only (get-pool-status)
+  (ok { 
+    total-balance: (var-get total-pool-balance),
+    min-contribution: (var-get min-contribution)
+  }))
+
+(define-read-only (get-operator-pool-info (operator principal))
+  (ok (map-get? insurance-pool { operator: operator })))
+
+(define-read-only (check-claim-eligibility (operator principal))
+  (match (map-get? node-reputation { node-id: operator })
+    rep-data
+    (ok (and 
+      (> (get slash-count rep-data) u0)
+      (>= (get reputation-score rep-data) min-insurance-reputation)
+      (is-some (map-get? insurance-pool { operator: operator }))))
+    (ok false)))
